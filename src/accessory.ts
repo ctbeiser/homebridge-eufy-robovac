@@ -1,286 +1,178 @@
-import { Service, PlatformAccessory, CharacteristicValue } from 'homebridge';
+import type { Service, PlatformAccessory, CharacteristicValue } from 'homebridge';
 
-import { EufyRobovacPlatform } from './platform';
-import { ErrorCode, RoboVac, StatusDps, StatusResponse, WorkStatus, getErrorCodeFriendlyName, statusDpsFriendlyNames } from './robovac-api';
-import { Logger } from './consoleLogger';
+import type { EufyRobovacPlatform } from './platform';
+import type { DeviceConfig } from './config';
+import type { Logger } from './consoleLogger';
+import { RoboVac } from './robovac-api';
+import { StatusDps, type StatusResponse, WorkStatus, getErrorCodeFriendlyName, isDeviceError } from './status';
 
 export class EufyRobovacAccessory {
-  private readonly platform: EufyRobovacPlatform;
-  private readonly accessory: PlatformAccessory;
-  private readonly informationService: Service;
   private readonly vacuumService: Service;
-  private readonly findRobotService: Service | undefined;
-  private readonly batteryService: Service | undefined;
-  private readonly errorSensorService: Service | undefined;
+  private readonly findRobotService?: Service;
+  private readonly batteryService?: Service;
+  private readonly errorSensorService?: Service;
   private readonly roboVac: RoboVac;
-  private readonly log: Logger;
-
   private readonly name: string;
-  private readonly connectionConfig: { deviceId: string; localKey: string; deviceIp: string };
-  private readonly findButtonEnabled: boolean;
-  private readonly batteryInformationEnabled: boolean;
-  private readonly errorSensorEnabled: boolean;
-
-
-  private readonly callbackTimeout = 3000;
   private readonly cachingDuration = 60000;
   private readonly lowBatteryThreshold = 10;
 
-  constructor(platform: EufyRobovacPlatform, accessory: PlatformAccessory, config: any, log: Logger) {
-
-    log.debug('Initializing EufyRobovacAccessory...');
-
-    this.platform = platform;
-    this.accessory = accessory;
-    this.log = log;
-
+  constructor(
+    private readonly platform: EufyRobovacPlatform,
+    accessory: PlatformAccessory,
+    config: DeviceConfig,
+    private readonly log: Logger,
+  ) {
     this.name = accessory.displayName;
-    this.connectionConfig = {
-      deviceId: config.deviceId,
-      localKey: config.localKey,
-      deviceIp: config.deviceIp
-    };
-    this.findButtonEnabled = config.findButtonEnabled;
-    this.batteryInformationEnabled = config.batteryInformationEnabled;
-    this.errorSensorEnabled = config.errorSensorEnabled;
+    const { Service, Characteristic } = platform;
+    const information = accessory.getService(Service.AccessoryInformation)
+      ?? accessory.addService(Service.AccessoryInformation);
+    information.getCharacteristic(Characteristic.Identify).onSet(this.setIdentify.bind(this));
+    information.setCharacteristic(Characteristic.Manufacturer, 'Eufy');
+    information.setCharacteristic(Characteristic.Model, 'RoboVac');
+    information.setCharacteristic(Characteristic.Name, this.name);
+    information.setCharacteristic(Characteristic.SerialNumber, config.deviceId);
+    information.setCharacteristic(Characteristic.FirmwareRevision, 'unknown');
 
-    // set accessory information
-    this.informationService = this.accessory.getService(this.platform.Service.AccessoryInformation)!;
-    this.informationService.getCharacteristic(this.platform.Characteristic.Identify).onSet(this.setIdentify.bind(this));
-    this.informationService.setCharacteristic(this.platform.Characteristic.Manufacturer, 'Eufy');
-    this.informationService.setCharacteristic(this.platform.Characteristic.Model, 'RoboVac');
-    this.informationService.setCharacteristic(this.platform.Characteristic.Name, this.name);
-    this.informationService.setCharacteristic(this.platform.Characteristic.SerialNumber, config.deviceId);
-    this.informationService.setCharacteristic(this.platform.Characteristic.FirmwareRevision, "unknown");
-
-    // create main service for the vacuum cleaner
-    if (config.useSwitchService) {
-      this.vacuumService = this.accessory.getService("Vacuum") || this.accessory.addService(this.platform.Service.Switch, "Vacuum", "VACUUM");
-    } else {
-      this.vacuumService = this.accessory.getService("Vacuum") || this.accessory.addService(this.platform.Service.Fan, "Vacuum");
-    }
-    this.vacuumService.getCharacteristic(this.platform.Characteristic.On)
+    this.vacuumService = accessory.getService('Vacuum') ?? (config.useSwitchService
+      ? accessory.addService(Service.Switch, 'Vacuum', 'VACUUM')
+      : accessory.addService(Service.Fan, 'Vacuum'));
+    this.vacuumService.getCharacteristic(Characteristic.On)
       .onGet(this.getRunning.bind(this))
       .onSet(this.setRunning.bind(this));
 
-    // create find robot service
-    if (this.findButtonEnabled) {
-      this.findRobotService = this.accessory.getService("FindRobot") || this.accessory.addService(this.platform.Service.Switch, "FindRobot", "FIND_ROBOT");
-      this.findRobotService.getCharacteristic(this.platform.Characteristic.On)
+    if (config.findButtonEnabled) {
+      this.findRobotService = accessory.getService('FindRobot') ?? accessory.addService(Service.Switch, 'FindRobot', 'FIND_ROBOT');
+      this.findRobotService.getCharacteristic(Characteristic.On)
         .onGet(this.getFindRobot.bind(this))
         .onSet(this.setFindRobot.bind(this));
     }
 
-    // create battery service
-    if (this.batteryInformationEnabled) {
-      this.batteryService = this.accessory.getService("Battery") || this.accessory.addService(this.platform.Service.Battery, "Battery", "BATTERY");
-      this.batteryService.getCharacteristic(this.platform.Characteristic.StatusLowBattery)
-        .onGet(this.getLowBattery.bind(this));
-      this.batteryService.getCharacteristic(this.platform.Characteristic.BatteryLevel)
-        .onGet(this.getBatteryLevel.bind(this));
-      this.batteryService.getCharacteristic(this.platform.Characteristic.ChargingState)
-        .onGet(this.getCharging.bind(this));
+    if (config.batteryInformationEnabled) {
+      this.batteryService = accessory.getService('Battery') ?? accessory.addService(Service.Battery, 'Battery', 'BATTERY');
+      this.batteryService.getCharacteristic(Characteristic.StatusLowBattery).onGet(this.getLowBattery.bind(this));
+      this.batteryService.getCharacteristic(Characteristic.BatteryLevel).onGet(this.getBatteryLevel.bind(this));
+      this.batteryService.getCharacteristic(Characteristic.ChargingState).onGet(this.getCharging.bind(this));
     }
 
-    // create error sensor service
-    if (this.errorSensorEnabled) {
-      this.errorSensorService = this.accessory.getService("ErrorSensor") || this.accessory.addService(this.platform.Service.MotionSensor, "ErrorSensor", "ERROR_SENSOR");
-      this.errorSensorService.getCharacteristic(this.platform.Characteristic.MotionDetected)
-        .onGet(this.getErrorStatus.bind(this))
+    if (config.errorSensorEnabled) {
+      this.errorSensorService = accessory.getService('ErrorSensor') ?? accessory.addService(Service.MotionSensor, 'ErrorSensor', 'ERROR_SENSOR');
+      this.errorSensorService.getCharacteristic(Characteristic.MotionDetected).onGet(this.getErrorStatus.bind(this));
     }
 
-    this.roboVac = new RoboVac(this.connectionConfig, this.updateCharacteristics.bind(this), this.cachingDuration, this.log);
-
-    this.log.info('Finished initializing accessory:', this.name);
+    this.roboVac = new RoboVac(config, this.updateCharacteristics.bind(this), this.cachingDuration, log);
+    log.info('Finished initializing accessory:', this.name);
   }
 
-  /**
-   * Handle the "GET" requests from HomeKit
-   * These are sent when HomeKit wants to know the current state of the accessory, for example, checking if a Light bulb is on.
-   */
-  async getRunning(): Promise<CharacteristicValue> {
-    this.log.debug(`getRunning for ${this.name}`);
-
+  // Preserve the operation's result type. Timeouts only reject, and all eight
+  // handlers must release their timers when an operation settles early.
+  private async request<T>(operation: () => Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { reject(new Error('Request timed out')); }, this.roboVac.requestTimeout);
+    });
     try {
-      return await Promise.race([
-        this.roboVac.getRunning(),
-        new Promise<boolean>((resolve, reject) => {
-          setTimeout(() => reject(new Error("Request timed out")), this.callbackTimeout);
-        })
-      ]);
-    } catch {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      return await Promise.race([operation(), timeout]);
+    } catch (error) {
+      this.log.debug(`Request failed for ${this.name}`, error);
+      const { HapStatusError, HAPStatus } = this.platform.api.hap;
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  async getFindRobot(): Promise<CharacteristicValue> {
-    this.log.debug(`getFindRobot for ${this.name}`);
-
-    try {
-      return await Promise.race([
-        this.roboVac.getFindRobot(),
-        new Promise<boolean>((resolve, reject) => {
-          setTimeout(() => reject(new Error("Request timed out")), this.callbackTimeout);
-        })
-      ]);
-    } catch {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
+  getRunning(): Promise<boolean> {
+    return this.request(() => this.roboVac.getRunning());
   }
 
-  async getLowBattery(): Promise<CharacteristicValue> {
-    this.log.debug(`getLowBattery for ${this.name}`);
-
-    try {
-      const battery_level = await Promise.race([
-        this.roboVac.getBatteryLevel(),
-        new Promise<number>((resolve, reject) => {
-          setTimeout(() => reject(new Error("Request timed out")), this.callbackTimeout);
-        })
-      ]);
-      return battery_level <= this.lowBatteryThreshold;
-    } catch {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
+  getFindRobot(): Promise<boolean> {
+    return this.request(() => this.roboVac.getFindRobot());
   }
 
-  async getBatteryLevel(): Promise<CharacteristicValue> {
-    this.log.debug(`getBatteryLevel for ${this.name}`);
-
-    try {
-      return await Promise.race([
-        this.roboVac.getBatteryLevel(),
-        new Promise<number>((resolve, reject) => {
-          setTimeout(() => reject(new Error("Request timed out")), this.callbackTimeout);
-        })
-      ]);
-    } catch {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
+  async getLowBattery(): Promise<number> {
+    return this.lowBatteryStatus(await this.getBatteryLevel());
   }
 
-  async getCharging(): Promise<CharacteristicValue> {
-    this.log.debug(`getCharging for ${this.name}`);
-
-    try {
-      const work_status = await Promise.race([
-        this.roboVac.getWorkStatus(),
-        new Promise<WorkStatus>((resolve, reject) => {
-          setTimeout(() => reject(new Error("Request timed out")), this.callbackTimeout);
-        })
-      ]);
-      return this.workStatusToChargingState(work_status);
-    } catch {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
+  getBatteryLevel(): Promise<number> {
+    return this.request(() => this.roboVac.getBatteryLevel());
   }
 
-  async getErrorStatus(): Promise<CharacteristicValue> {
-    this.log.debug(`getErrorStatus for ${this.name}`);
-
-    try {
-      const error_code = await Promise.race([
-        this.roboVac.getErrorCode(),
-        new Promise<string>((resolve, reject) => {
-          setTimeout(() => reject(new Error("Request timed out")), this.callbackTimeout);
-        })
-      ]);
-      return error_code !== ErrorCode.NO_ERROR;
-    } catch {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
+  async getCharging(): Promise<number> {
+    const status = await this.request(() => this.roboVac.getWorkStatus());
+    return this.workStatusToChargingState(status);
   }
 
-  /**
-   * Handle "SET" requests from HomeKit
-   * These are sent when the user changes the state of an accessory, for example, turning on a Light bulb.
-   */
-  async setRunning(state: CharacteristicValue) {
-    this.log.debug(`setRunning for ${this.name} set to ${state}`);
-
-    if (!state && this.roboVac.getRunningCached() == false) {
-      // don't send additional "GO HOME" command when already off
-      this.log.debug(`setRunning for ${this.name} set to ${state} received, but not sending GO HOME command because according to cache the device is already off`);
-      return;
-    }
-
-    try {
-      return await Promise.race([
-        (state) ? this.roboVac.setPlayPause(true) : this.roboVac.setGoHome(true),
-        new Promise<void>((resolve, reject) => {
-          setTimeout(() => reject(new Error("Request timed out")), this.callbackTimeout);
-        })
-      ]);
-    } catch {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
+  async getErrorStatus(): Promise<boolean> {
+    return isDeviceError(await this.request(() => this.roboVac.getErrorCode()));
   }
 
-  async setFindRobot(state: CharacteristicValue) {
-    this.log.debug(`setFindRobot for ${this.name} set to ${state}`);
-
-    try {
-      return await Promise.race([
-        this.roboVac.setFindRobot(state as boolean),
-        new Promise<void>((resolve, reject) => {
-          setTimeout(() => reject(new Error("Request timed out")), this.callbackTimeout);
-        })
-      ]);
-    } catch {
-      throw new this.platform.api.hap.HapStatusError(this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
-    }
+  private switchValue(value: CharacteristicValue): boolean {
+    if (typeof value === 'boolean') return value;
+    if (value === 0 || value === 1) return value === 1;
+    const { HapStatusError, HAPStatus } = this.platform.api.hap;
+    throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST);
   }
 
-  /**
-   * Handle requests to set the "Identify" characteristic
-   */
-  setIdentify(value: any) {
+  async setRunning(value: CharacteristicValue): Promise<void> {
+    const running = this.switchValue(value);
+    if (!running && this.roboVac.getRunningCached() === false) return;
+    await this.request(() => running ? this.roboVac.setPlayPause(true) : this.roboVac.setGoHome(true));
+  }
+
+  async setFindRobot(value: CharacteristicValue): Promise<void> {
+    const find = this.switchValue(value);
+    await this.request(() => this.roboVac.setFindRobot(find));
+  }
+
+  setIdentify(value: CharacteristicValue): void {
     this.log.info('Triggered SET Identify:', value);
   }
 
-  updateCharacteristics(statusResponse: StatusResponse) {
-    this.log.debug(`updateCharacteristics for ${this.name}`);
-    let counter = 0;
-    if (statusResponse.dps[StatusDps.RUNNING] !== undefined) {
-      this.log.debug(`updating ${statusDpsFriendlyNames.get(StatusDps.RUNNING)} for ${this.name} to ${statusResponse.dps[StatusDps.RUNNING]}`);
-      this.vacuumService.updateCharacteristic(this.platform.Characteristic.On, statusResponse.dps[StatusDps.RUNNING]);
-      counter++;
+  updateCharacteristics({ dps }: StatusResponse): void {
+    const { Characteristic } = this.platform;
+    const running = dps[StatusDps.RUNNING];
+    const find = dps[StatusDps.FIND_ROBOT];
+    const battery = dps[StatusDps.BATTERY_LEVEL];
+    const activity = dps[StatusDps.WORK_STATUS];
+    const error = dps[StatusDps.ERROR_CODE];
+
+    if (typeof running === 'boolean') {
+      this.vacuumService.updateCharacteristic(Characteristic.On, running);
     }
-    if (this.findRobotService && statusResponse.dps[StatusDps.FIND_ROBOT] !== undefined) {
-      this.log.debug(`updating ${statusDpsFriendlyNames.get(StatusDps.FIND_ROBOT)} for ${this.name} to ${statusResponse.dps[StatusDps.FIND_ROBOT]}`);
-      this.findRobotService.updateCharacteristic(this.platform.Characteristic.On, statusResponse.dps[StatusDps.FIND_ROBOT]);
-      counter++;
+    if (typeof find === 'boolean') {
+      this.findRobotService?.updateCharacteristic(Characteristic.On, find);
     }
-    if (this.batteryService) {
-      if (statusResponse.dps[StatusDps.BATTERY_LEVEL] !== undefined) {
-        this.log.debug(`updating ${statusDpsFriendlyNames.get(StatusDps.BATTERY_LEVEL)} for ${this.name} to ${statusResponse.dps[StatusDps.BATTERY_LEVEL]}`);
-        this.batteryService.updateCharacteristic(this.platform.Characteristic.StatusLowBattery, statusResponse.dps[StatusDps.BATTERY_LEVEL] <= this.lowBatteryThreshold);
-        this.batteryService.updateCharacteristic(this.platform.Characteristic.BatteryLevel, statusResponse.dps[StatusDps.BATTERY_LEVEL]);
-        counter++;
-      }
-      if (statusResponse.dps[StatusDps.WORK_STATUS] !== undefined) {
-        this.log.debug(`updating ${statusDpsFriendlyNames.get(StatusDps.WORK_STATUS)} for ${this.name} to ${statusResponse.dps[StatusDps.WORK_STATUS]}`);
-        this.batteryService.updateCharacteristic(this.platform.Characteristic.ChargingState, this.workStatusToChargingState(statusResponse.dps[StatusDps.WORK_STATUS] as WorkStatus));
-        counter++;
-      }
+    if (typeof battery === 'number') {
+      this.batteryService?.updateCharacteristic(Characteristic.StatusLowBattery, this.lowBatteryStatus(battery));
+      this.batteryService?.updateCharacteristic(Characteristic.BatteryLevel, battery);
     }
-    if (this.errorSensorService && statusResponse.dps[StatusDps.ERROR_CODE] !== undefined) {
-      const is_error = (statusResponse.dps[StatusDps.ERROR_CODE] !== ErrorCode.NO_ERROR);
-      this.log.debug(`updating Error Sensor status for ${this.name} to ${is_error}`);
-      this.errorSensorService.updateCharacteristic(this.platform.Characteristic.MotionDetected, is_error);
-      if (is_error) this.log.info(`${this.name} reported a device error: ${getErrorCodeFriendlyName(statusResponse.dps[StatusDps.ERROR_CODE])}`);
-      counter++;
+    if (activity !== undefined && activity !== null) {
+      this.batteryService?.updateCharacteristic(Characteristic.ChargingState, this.workStatusToChargingState(activity));
     }
-    this.log.debug(`updateCharacteristics for ${this.name} complete - updated ${counter} characteristics.`)
+    if (this.errorSensorService !== undefined && error !== undefined && error !== null) {
+      const hasError = isDeviceError(error);
+      this.errorSensorService.updateCharacteristic(Characteristic.MotionDetected, hasError);
+      if (hasError) this.log.info(`${this.name} reported a device error: ${getErrorCodeFriendlyName(error)}`);
+    }
   }
 
-  workStatusToChargingState(workStatus: WorkStatus): number {
-    switch (workStatus) {
+  private lowBatteryStatus(level: number): number {
+    const { StatusLowBattery } = this.platform.Characteristic;
+    return level <= this.lowBatteryThreshold ? StatusLowBattery.BATTERY_LEVEL_LOW : StatusLowBattery.BATTERY_LEVEL_NORMAL;
+  }
+
+  private workStatusToChargingState(status: WorkStatus): number {
+    const { ChargingState } = this.platform.Characteristic;
+    switch (status) {
       case WorkStatus.CHARGING:
       case WorkStatus.CHARGING_COMPLETED:
-        return this.platform.Characteristic.ChargingState.CHARGING;
-      default:
-        return this.platform.Characteristic.ChargingState.NOT_CHARGING;
+        return ChargingState.CHARGING;
+      case WorkStatus.RUNNING:
+      case WorkStatus.STAND_BY:
+      case WorkStatus.PAUSED:
+      case WorkStatus.SLEEPING:
+      case WorkStatus.RECHARGE_NEEDED:
+        return ChargingState.NOT_CHARGING;
     }
   }
 }

@@ -38,23 +38,22 @@ To configure manually, add to the `platform` section of homebridge's `config.jso
     {
       "devices": [
         {
-          "name": "<deviceName, required>",
-          "deviceId": "<deviceId, required>",
-          "localKey": "<localKey, required>",
-          "deviceIp": "<deviceIp, defaults to undefined>",
-          "useSwitchService": "<true | false, defaults to false>",
-          "findButtonEnabled": "<true | false, defaults to true>",
-          "batteryInformationEnabled": "<true | false, defaults to true>",
-          "errorSensorEnabled": "<true | false, defaults to true>"
+          "name": "Vacuum Cleaner",
+          "deviceId": "<your device ID>",
+          "localKey": "<your 16-character local key>",
+          "useSwitchService": false,
+          "findButtonEnabled": true,
+          "batteryInformationEnabled": true,
+          "errorSensorEnabled": true
         }
       ],
-      "debugLog": "<true | false, defaults to false>",
+      "debugLogEnabled": false,
       "platform": "EufyRobovac"
     }
   ``` 
 
-You can add multiple RoboVacs under `devices`.
-* `deviceName`: Give each device a unique name.
+You can add multiple RoboVacs under `devices`. Use JSON booleans without quotes. The plugin logs the index of any invalid or duplicate entry and continues with the remaining devices.
+* Give each device a unique `name`.
 * `deviceId`/`localKey`: Required to access your device's API (see instructions above).
 * `deviceIp`: If your device has a static IP, enter it here to improve performance.
 * `useSwitchService`: By default, RoboVac will be added to Home app as a fan accessory (since HomeKit does not natively support vacuums). If set to true, a Switch accessory will be used instead.
@@ -62,7 +61,7 @@ You can add multiple RoboVacs under `devices`.
 * `batteryInformationEnabled`: If set to true, the device will show information about the battery charge level and charging status.
 * `errorSensorEnabled`: If set to true, a motion sensor that reacts to the device's error messages will also be added. Also, the devices error messages will be logged to HomeBridge.
 
-* `debugLog`: Diverts the log messages for all log levels directly to the console.
+* Set `debugLogEnabled` to `true` to send all log levels directly to the console.
 * `platform`: Tells Homebridge that this platform config belongs to this plugin. Do not change. 
 
 ### Thank You
@@ -73,4 +72,4 @@ You can add multiple RoboVacs under `devices`.
 
 ## Development
 
-This plugin is written in TypeScript. You should just need to run `npm run build` after making changes in the `src/` directory.
+Run `npm ci` to install dependencies. Use `npm run check` to type-check the plugin and its type tests, lint the source, build it, and run the tests with a simulated vacuum. Use `npm run typecheck` for a quick check without writing build files.

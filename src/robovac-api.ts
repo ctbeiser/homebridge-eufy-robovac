@@ -1,435 +1,303 @@
-import { ConsoleLogger, Logger } from "./consoleLogger"
-
 import TuyAPI from 'tuyapi';
+import { ConsoleLogger, type Logger } from './consoleLogger';
+import type { ConnectionConfig } from './config';
+import {
+    formatStatusResponse, parseStatus, StatusDps, statusDpsFriendlyNames,
+    type CleanSpeed, type DeviceErrorCode, type Direction, type StatusResponse,
+    type StatusValues, type WorkMode, type WorkStatus,
+} from './status';
 
-export enum StatusDps {
-    DEFAULT = '1',
-    RUNNING = '2',
-    DIRECTION = '3',
-    WORK_MODE = '5',
-    WORK_STATUS = '15',
-    GO_HOME = '101',
-    CLEAN_SPEED = '102',
-    FIND_ROBOT = '103',
-    BATTERY_LEVEL = '104',
-    ERROR_CODE = '106'
-}
+export * from './status';
+export type RobovacStatus = StatusResponse;
 
-export const statusDpsFriendlyNames = new Map<string, string>([
-    [StatusDps.DEFAULT, "Default Property (ignore)"],
-    [StatusDps.RUNNING, "Running"],
-    [StatusDps.DIRECTION, "Direction"],
-    [StatusDps.WORK_MODE, "Work Mode"],
-    [StatusDps.WORK_STATUS, "Work Status"],
-    [StatusDps.GO_HOME, "Go Home"],
-    [StatusDps.CLEAN_SPEED, "Clean Speed"],
-    [StatusDps.FIND_ROBOT, "Find Robot"],
-    [StatusDps.BATTERY_LEVEL, "Battery Level"],
-    [StatusDps.ERROR_CODE, "Error Code"]
-]
-);
-
-export interface StatusResponse {
-    devId: string,
-    dps: {
-        [StatusDps.DEFAULT]?: boolean,
-        [StatusDps.RUNNING]?: boolean,
-        [StatusDps.DIRECTION]?: string,
-        [StatusDps.WORK_MODE]?: string,
-        [StatusDps.WORK_STATUS]?: string,
-        [StatusDps.GO_HOME]?: boolean,
-        [StatusDps.CLEAN_SPEED]?: string,
-        [StatusDps.FIND_ROBOT]?: boolean,
-        [StatusDps.BATTERY_LEVEL]?: number,
-        [StatusDps.ERROR_CODE]?: string,
-    }
-}
-
-export interface RobovacStatus {
-    devId: string,
-    dps: {
-        [StatusDps.DEFAULT]: boolean,
-        [StatusDps.RUNNING]: boolean,
-        [StatusDps.DIRECTION]: string,
-        [StatusDps.WORK_MODE]: string,
-        [StatusDps.WORK_STATUS]: string,
-        [StatusDps.GO_HOME]: boolean,
-        [StatusDps.CLEAN_SPEED]: string,
-        [StatusDps.FIND_ROBOT]: boolean,
-        [StatusDps.BATTERY_LEVEL]: number,
-        [StatusDps.ERROR_CODE]: string,
-    }
-}
-
-export function formatStatusResponse(statusResponse: StatusResponse): string {
-    let formattedStatus = `-- Status Start --\n`
-    for (const dps of Object.values(StatusDps)) {
-        if (dps in statusResponse.dps) {
-            formattedStatus += `- ${statusDpsFriendlyNames.get(dps)}: ${(statusResponse.dps)[dps]}\n`
-        }
-    }
-    formattedStatus += `-- Status End --`
-    return formattedStatus;
-}
-
-export enum Direction {
-    FORWARD = 'forward',
-    BACKWARD = 'backward',
-    LEFT = 'left',
-    RIGHT = 'right'
-}
-
-export enum WorkMode {
-    AUTO = 'auto',
-    SMALL_ROOM = 'SmallRoom',
-    SPOT = 'Spot',
-    EDGE = 'Edge',
-    NO_SWEEP = 'Nosweep'
-}
-
-export enum WorkStatus {
-    // Cleaning
-    RUNNING = 'Running',
-    // Not in the dock, paused
-    STAND_BY = 'standby',
-    // Not in the dock - goes into this state after being paused for a while
-    SLEEPING = 'Sleeping',
-    // In the dock, charging
-    CHARGING = 'Charging',
-    // In the dock, full charged
-    CHARGING_COMPLETED = 'completed',
-    // Going home because battery is depleted or home was pressed
-    RECHARGE_NEEDED = 'Recharge'
-}
-
-export enum CleanSpeed {
-    STANDARD = 'Standard',
-    BOOST_IQ = 'Boost_IQ',
-    MAX = 'Max',
-    NO_SUCTION = 'No_suction'
-}
-
-export enum ErrorCode {
-    NO_ERROR = 'no_error',
-    STUCK_5_MIN = 'Stuck_5_min',
-    CRASH_BAR_STUCK = 'Crash_bar_stuck',
-    SENSOR_DIRTY = 'sensor_dirty',
-    NOT_ENOUGH_POWER = 'N_enough_pow',
-    WHEEL_STUCK = 'Wheel_stuck',
-    S_BRUSH_STUCK = 'S_brush_stuck',
-    FAN_STUCK = 'Fan_stuck',
-    R_BRUSH_STUCK = 'R_brush_stuck'
-}
-
-export const errorCodeFriendlyNames = new Map<string, string>([
-    [ErrorCode.NO_ERROR, "No Error"],
-    [ErrorCode.STUCK_5_MIN, "Stuck (5 Minutes)"],
-    [ErrorCode.CRASH_BAR_STUCK, "Crash Bar Stuck"],
-    [ErrorCode.SENSOR_DIRTY, "Sensor Dirty"],
-    [ErrorCode.NOT_ENOUGH_POWER, "Not Enough Power"],
-    [ErrorCode.WHEEL_STUCK, "Wheel Stuck"],
-    [ErrorCode.S_BRUSH_STUCK, "Brush Stuck"],
-    [ErrorCode.FAN_STUCK, "Fan Stuck"],
-    [ErrorCode.R_BRUSH_STUCK, "Brush Stuck"]
-]
-);
-
-export function getErrorCodeFriendlyName(errorCode: string) {
-    return errorCodeFriendlyNames.get(errorCode) ?? errorCode;
-}
+type WritableDps = StatusDps.RUNNING | StatusDps.DIRECTION | StatusDps.WORK_MODE |
+    StatusDps.GO_HOME | StatusDps.CLEAN_SPEED | StatusDps.FIND_ROBOT;
 
 export class RoboVac {
-    api: TuyAPI;
-    directConnect: boolean;
-    lastStatus: RobovacStatus;
-    lastStatusUpdate: Date;
-    lastStatusValid: boolean;
-    cachingDuration: number;
-    ongoingStatusUpdate: Promise<RobovacStatus> | null;
-    log: Logger;
-    consoleDebugLog: boolean;
+    private readonly api: TuyAPI;
+    private readonly directConnect: boolean;
+    private cache: { readonly status: StatusResponse; readonly updatedAt: number } | null = null;
+    private ongoingStatusUpdate: Promise<StatusResponse> | null = null;
+    private connecting: Promise<void> | undefined;
 
-    constructor(config: { deviceId: string, localKey: string, deviceIp: string }, dataReceivedCallback: (statusResponse: StatusResponse) => void, cachingDuration: number, log: Logger = new ConsoleLogger()) {
-        this.cachingDuration = cachingDuration;
-        this.log = log;
-        if (log instanceof ConsoleLogger) {
-            this.consoleDebugLog = ((log as ConsoleLogger).logLevel <= 1);
-        } else {
-            this.consoleDebugLog = false;
-        }
-
-        this.directConnect = (config.deviceIp != null && config.deviceIp != "");
-
+    constructor(config: ConnectionConfig, dataReceivedCallback: (status: StatusResponse) => void,
+        private readonly cachingDuration: number, private readonly log: Logger = new ConsoleLogger()) {
+        const ip = config.deviceIp?.trim();
+        this.directConnect = ip !== undefined && ip !== '';
         this.api = new TuyAPI({
             id: config.deviceId,
             key: config.localKey,
-            ip: this.directConnect ? config.deviceIp : undefined,
+            ...(ip === undefined || ip === '' ? {} : { ip }),
             version: '3.3',
-            issueRefreshOnConnect: true
+            issueRefreshOnConnect: true,
         });
 
-        // Add event listeners
         this.api.on('connected', () => {
             log.info('Connected to device!');
         });
 
         this.api.on('disconnected', () => {
+            this.cache = null;
+            this.ongoingStatusUpdate = null;
             log.info('Disconnected from device.');
         });
 
-        this.api.on('error', (error: any) => {
+        this.api.on('error', (error: unknown) => {
             log.error('Error!', error);
             this.disconnect();
         });
 
-        this.api.on('dp-refresh', (data: any) => {
-            if (this.consoleDebugLog) {
-                try {
-                    this.log.debug("Received dps refresh data from device:", "\n" + formatStatusResponse(data));
-                } catch (e) {
-                    this.log.debug("Received dps refresh data from device:", data)
-                }
-            } else {
-                this.log.debug("Received dps refresh data from device:", data)
-            }
+        const receive = (data: unknown, refresh: boolean): void => {
+            const status = parseStatus(data);
+            if (status === undefined) return;
+            log.debug('Received data from device:', log instanceof ConsoleLogger ? formatStatusResponse(status) : status);
 
-            if (data.dps) {
-                Object.assign(this.lastStatus.dps, data.dps);
-                this.lastStatusUpdate = new Date();
-                dataReceivedCallback(data);
+            if (this.cache !== null) {
+                // Unrelated pushes must not extend the lifetime of the entire snapshot.
+                const { status: previous, updatedAt } = this.cache;
+                this.cache = {
+                    updatedAt,
+                    status: { ...previous, dps: { ...previous.dps, ...status.dps } },
+                };
+            } else if (!refresh) {
+                this.cache = { status, updatedAt: Date.now() };
             }
-        });
+            dataReceivedCallback(status);
+        };
+        this.api.on('dp-refresh', data => { receive(data, true); });
+        this.api.on('data', data => { receive(data, false); });
 
-        this.api.on('data', (data: any) => {
-            if (this.consoleDebugLog) {
-                try {
-                    this.log.debug("Received data from device:", "\n" + formatStatusResponse(data));
-                } catch (e) {
-                    this.log.debug("Received data from device:", data)
-                }
-            } else {
-                this.log.debug("Received data from device:", data)
-            }
-
-            if (data.dps) {
-                Object.assign(this.lastStatus.dps, data.dps);
-                this.lastStatusUpdate = new Date();
-                this.lastStatusValid = true;
-                dataReceivedCallback(data);
-            }
-        });
-
-        // init with default values
-        this.lastStatus = {
-            devId: "default - invalid",
-            dps: {
-                [StatusDps.DEFAULT]: false,
-                [StatusDps.RUNNING]: false,
-                [StatusDps.DIRECTION]: Direction.FORWARD,
-                [StatusDps.WORK_MODE]: WorkMode.NO_SWEEP,
-                [StatusDps.WORK_STATUS]: WorkStatus.CHARGING,
-                [StatusDps.GO_HOME]: false,
-                [StatusDps.CLEAN_SPEED]: CleanSpeed.NO_SUCTION,
-                [StatusDps.FIND_ROBOT]: false,
-                [StatusDps.BATTERY_LEVEL]: -1,
-                [StatusDps.ERROR_CODE]: "default - invalid",
-            }
-        }
-        this.lastStatusUpdate = new Date(0);
-        this.lastStatusValid = false;
-        this.ongoingStatusUpdate = null;
-
-        this.connect().catch((e) => {
-            this.log.error("Error during initial connect:", e);
+        this.connect().catch((error: unknown) => {
+            log.error('Error during initial connect:', error);
         });
     }
 
+    // Discovery can take several seconds. Leave margin before HomeKit's
+    // nine-second deadline and keep the connected path short.
+    get requestTimeout(): number {
+        return this.api.isConnected() ? 3000 : 7000;
+    }
+
     async connect(): Promise<void> {
+        if (this.connecting === undefined) {
+            this.connecting = this.openConnection().finally(() => {
+                this.connecting = undefined;
+            });
+        }
+        return this.connecting;
+    }
+
+    private async openConnection(): Promise<void> {
         if (!this.directConnect) {
             // Find device on network if there is no ip specified in config
-            await this.api.find()
+            await this.api.find();
         }
 
         // Connect to device
         await this.api.connect();
     }
 
-    async disconnect() {
+    private async prepareRequest(): Promise<number> {
+        const deadline = Date.now() + this.requestTimeout;
+        if (!this.api.isConnected()) await this.connect();
+        // In particular, don't start a cleaning cycle after HomeKit gave up.
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error("Device connection timed out");
+        return remaining;
+    }
+
+    disconnect(): void {
         this.ongoingStatusUpdate = null;
-        this.lastStatusValid = false;
-        if (this.api.isConnected()) {
-            await this.api.disconnect();
-        }
+        this.cache = null;
+        if (this.api.isConnected()) this.api.disconnect();
     }
 
-    getStatusCached(): RobovacStatus | null {
-        return this.lastStatusValid ? this.lastStatus : null;
+    getStatusCached(): StatusResponse | null {
+        if (this.cache === null) return null;
+        const age = Date.now() - this.cache.updatedAt;
+        return age >= 0 && age <= this.cachingDuration ? this.cache.status : null;
     }
 
-    async getStatus(): Promise<RobovacStatus> {
-        if (!this.lastStatusValid || Math.abs(new Date().getTime() - this.lastStatusUpdate.getTime()) > this.cachingDuration) {
-            return this.getStatusFromDeviceSynchronized();
-        } else {
-            this.log.debug("Status request within max status update age");
-            return this.lastStatus;
-        }
+    async getStatus(): Promise<StatusResponse> {
+        return this.getStatusCached() ?? this.getStatusFromDeviceSynchronized();
     }
 
-    async getStatusFromDeviceSynchronized(): Promise<RobovacStatus> {
-        if (this.ongoingStatusUpdate != null) {
+    async getStatusFromDeviceSynchronized(): Promise<StatusResponse> {
+        if (this.ongoingStatusUpdate !== null) {
             this.log.debug("Duplicate status update request detected");
             return this.ongoingStatusUpdate;
         }
 
-        this.ongoingStatusUpdate = this.getStatusFromDevice();
-        return this.ongoingStatusUpdate;
+        const update = this.getStatusFromDevice();
+        this.ongoingStatusUpdate = update;
+        try {
+            return await update;
+        } catch (e) {
+            // An interrupted request may settle after a new connection starts.
+            if (this.ongoingStatusUpdate === update) {
+                this.log.error("An error occurred (during GET status update)!", e);
+                this.disconnect();
+            }
+            throw e;
+        } finally {
+            if (this.ongoingStatusUpdate === update) this.ongoingStatusUpdate = null;
+        }
     }
 
-    async getStatusFromDevice(): Promise<RobovacStatus> {
+    async getStatusFromDevice(): Promise<StatusResponse> {
         this.log.info("Fetching status update...");
-        try {
-            if (!this.api.isConnected()) {
-                await this.connect();
-            }
+        const remaining = await this.prepareRequest();
+        const status = parseStatus(await this.queryStatus(remaining));
+        if (status === undefined) throw new Error("Invalid status response from device");
+        this.cache = { status, updatedAt: Date.now() };
+        this.log.debug("Status update retrieved.");
+        return status;
+    }
 
-            const schema = await this.api.get({ schema: true });
-            this.lastStatus = schema as RobovacStatus;
-            this.lastStatusUpdate = new Date();
-            this.lastStatusValid = true;
-            this.ongoingStatusUpdate = null;
-            this.log.debug("Status update retrieved.")
-            return this.lastStatus;
-        } catch (e) {
-            this.log.error("An error occurred (during GET status update)!", e);
-            try {
-                this.disconnect()
-            } catch (e2) {
-            }
-            throw e;
+    // TuyAPI can leave a GET pending if the reply is lost. Expire the shared
+    // request so later HomeKit reads can start a new one.
+    private async queryStatus(timeout: number) {
+        let timer: NodeJS.Timeout | undefined;
+        let onDisconnect: (() => void) | undefined;
+        const interrupted = new Promise<never>((_, reject) => {
+            onDisconnect = () => { reject(new Error("Device disconnected during status request")); };
+            this.api.once('disconnected', onDisconnect);
+            timer = setTimeout(() => { reject(new Error("Device status request timed out")); }, timeout);
+        });
+        try {
+            return await Promise.race([this.api.get({ schema: true }), interrupted]);
+        } finally {
+            clearTimeout(timer);
+            if (onDisconnect !== undefined) this.api.off('disconnected', onDisconnect);
         }
     }
 
-    async set(dps: StatusDps, newValue: any) {
-        this.log.debug("Setting", statusDpsFriendlyNames.get(dps), "to", newValue, "...");
+    private async set<K extends WritableDps>(dps: K, newValue: StatusValues[K]): Promise<void> {
+        const name = statusDpsFriendlyNames[dps];
+        this.log.debug("Setting", name, "to", newValue, "...");
         try {
-            if (!this.api.isConnected()) {
-                await this.connect();
+            await this.prepareRequest();
+            await this.api.set({ dps: Number(dps), set: newValue });
+            // An acknowledgement can omit the new activity. Invalidate the
+            // pre-command snapshot before the next Off request.
+            if (dps === StatusDps.RUNNING || dps === StatusDps.GO_HOME) {
+                this.cache = null;
             }
-
-            await this.api.set({ dps: parseInt(dps), set: newValue });
-            this.log.info("Setting", statusDpsFriendlyNames.get(dps), "to", newValue, "successful.");
-        } catch (e) {
-            this.log.error("An error occurred! (during SET of", statusDpsFriendlyNames.get(dps), "to", newValue, "): ", e);
-            try {
-                this.disconnect()
-            } catch (e2) {
-            }
-            throw e;
+            this.log.info("Setting", name, "to", newValue, "successful.");
+        } catch (error) {
+            this.log.error("Failed to set", name, error);
+            this.disconnect();
+            throw error;
         }
     }
 
-    async getRunning(): Promise<boolean> {
-        const robovacStatus = await this.getStatus();
-        return <boolean>robovacStatus.dps[StatusDps.RUNNING];
+    private async read<K extends StatusDps>(key: K): Promise<StatusValues[K]> {
+        const { dps } = await this.getStatus();
+        const value = dps[key];
+        if (value === undefined || value === null) {
+            throw new Error(`Missing or invalid ${statusDpsFriendlyNames[key]} (DPS ${key}) in device status`);
+        }
+        return value;
     }
 
-    async getDirection(): Promise<Direction> {
-        const robovacStatus = await this.getStatus();
-        return <Direction>robovacStatus.dps[StatusDps.DIRECTION];
+    getRunning(): Promise<boolean> {
+        return this.read(StatusDps.RUNNING);
     }
 
-    async getWorkMode(): Promise<WorkMode> {
-        const robovacStatus = await this.getStatus();
-        return <WorkMode>robovacStatus.dps[StatusDps.WORK_MODE];
+    getDirection(): Promise<Direction> {
+        return this.read(StatusDps.DIRECTION);
     }
 
-    async getWorkStatus(): Promise<WorkStatus> {
-        const robovacStatus = await this.getStatus();
-        return <WorkStatus>robovacStatus.dps[StatusDps.WORK_STATUS];
+    getWorkMode(): Promise<WorkMode> {
+        return this.read(StatusDps.WORK_MODE);
     }
 
-    async getGoHome(): Promise<boolean> {
-        const robovacStatus = await this.getStatus();
-        return <boolean>robovacStatus.dps[StatusDps.GO_HOME];
+    getWorkStatus(): Promise<WorkStatus> {
+        return this.read(StatusDps.WORK_STATUS);
     }
 
-    async getCleanSpeed(): Promise<CleanSpeed> {
-        const robovacStatus = await this.getStatus();
-        return <CleanSpeed>robovacStatus.dps[StatusDps.CLEAN_SPEED];
+    getGoHome(): Promise<boolean> {
+        return this.read(StatusDps.GO_HOME);
+    }
+
+    getCleanSpeed(): Promise<CleanSpeed> {
+        return this.read(StatusDps.CLEAN_SPEED);
     }
 
     async getFindRobot(): Promise<boolean> {
-        const robovacStatus = await this.getStatus();
-        return <boolean>robovacStatus.dps[StatusDps.FIND_ROBOT];
+        const { dps } = await this.getStatus();
+        const value = dps[StatusDps.FIND_ROBOT];
+        // Some models support the locate command but omit its switch state.
+        if (value === undefined && typeof dps[StatusDps.RUNNING] === 'boolean') return false;
+        if (typeof value !== 'boolean') throw new Error('Missing or invalid Find Robot (DPS 103) in device status');
+        return value;
     }
 
-    async getBatteryLevel(): Promise<number> {
-        const robovacStatus = await this.getStatus();
-        return <number>robovacStatus.dps[StatusDps.BATTERY_LEVEL];
+    getBatteryLevel(): Promise<number> {
+        return this.read(StatusDps.BATTERY_LEVEL);
     }
 
-    async getErrorCode(): Promise<string> {
-        const robovacStatus = await this.getStatus();
-        return <string>robovacStatus.dps[StatusDps.ERROR_CODE];
+    getErrorCode(): Promise<DeviceErrorCode> {
+        return this.read(StatusDps.ERROR_CODE);
     }
 
     getRunningCached(): boolean | null {
-        return this.lastStatusValid ? this.lastStatus.dps[StatusDps.RUNNING] : null;
+        return this.getStatusCached()?.dps[StatusDps.RUNNING] ?? null;
     }
 
     getDirectionCached(): Direction | null {
-        return this.lastStatusValid ? <Direction>this.lastStatus.dps[StatusDps.DIRECTION] : null;
+        return this.getStatusCached()?.dps[StatusDps.DIRECTION] ?? null;
     }
 
     getWorkModeCached(): WorkMode | null {
-        return this.lastStatusValid ? <WorkMode>this.lastStatus.dps[StatusDps.WORK_MODE] : null;
+        return this.getStatusCached()?.dps[StatusDps.WORK_MODE] ?? null;
     }
 
     getWorkStatusCached(): WorkStatus | null {
-        return this.lastStatusValid ? <WorkStatus>this.lastStatus.dps[StatusDps.WORK_STATUS] : null;
+        return this.getStatusCached()?.dps[StatusDps.WORK_STATUS] ?? null;
     }
 
     getGoHomeCached(): boolean | null {
-        return this.lastStatusValid ? this.lastStatus.dps[StatusDps.GO_HOME] : null;
+        return this.getStatusCached()?.dps[StatusDps.GO_HOME] ?? null;
     }
 
     getCleanSpeedCached(): CleanSpeed | null {
-        return this.lastStatusValid ? <CleanSpeed>this.lastStatus.dps[StatusDps.CLEAN_SPEED] : null;
+        return this.getStatusCached()?.dps[StatusDps.CLEAN_SPEED] ?? null;
     }
 
     getFindRobotCached(): boolean | null {
-        return this.lastStatusValid ? this.lastStatus.dps[StatusDps.FIND_ROBOT] : null;
+        return this.getStatusCached()?.dps[StatusDps.FIND_ROBOT] ?? null;
     }
 
     getBatteryLevelCached(): number | null {
-        return this.lastStatusValid ? this.lastStatus.dps[StatusDps.BATTERY_LEVEL] : null;
+        return this.getStatusCached()?.dps[StatusDps.BATTERY_LEVEL] ?? null;
     }
 
-    getErrorCodeCached(): string | null {
-        return this.lastStatusValid ? this.lastStatus.dps[StatusDps.ERROR_CODE] : null;
+    getErrorCodeCached(): DeviceErrorCode | null {
+        return this.getStatusCached()?.dps[StatusDps.ERROR_CODE] ?? null;
     }
 
-    async setPlayPause(newValue: boolean) {
+    setPlayPause(newValue: boolean): Promise<void> {
         return this.set(StatusDps.RUNNING, newValue);
     }
 
-    async setDirection(newValue: Direction) {
+    setDirection(newValue: Direction): Promise<void> {
         return this.set(StatusDps.DIRECTION, newValue);
     }
 
-    async setWorkMode(newValue: string) {
+    setWorkMode(newValue: WorkMode): Promise<void> {
         return this.set(StatusDps.WORK_MODE, newValue);
     }
 
-    async setGoHome(newValue: boolean) {
+    setGoHome(newValue: boolean): Promise<void> {
         return this.set(StatusDps.GO_HOME, newValue);
     }
 
-    async setCleanSpeed(newValue: string) {
+    setCleanSpeed(newValue: CleanSpeed): Promise<void> {
         return this.set(StatusDps.CLEAN_SPEED, newValue);
     }
 
-    async setFindRobot(newValue: boolean) {
+    setFindRobot(newValue: boolean): Promise<void> {
         return this.set(StatusDps.FIND_ROBOT, newValue);
     }
 }
